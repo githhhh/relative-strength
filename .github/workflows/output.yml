@@ -1,28 +1,13 @@
-name: Generate RS Ratings
-
+name: Read-only Yahoo session diagnosis
 on:
   push:
     branches: ['verify/rs-live-preflight-20261223']
-  schedule:
-    - cron: '17 22 * * 1-5'  # Tue-Sat 06:17 Asia/Shanghai
-  workflow_dispatch:
-  pull_request:
-    branches: [main]
-    paths:
-      - '*.py'
-      - 'requirements.txt'
-      - 'tests/**'
-      - '.github/workflows/output.yml'
-      - '.github/workflows/update_stocks.yml'
-
 permissions:
   contents: read
-
 jobs:
-  test:
-    if: github.event_name == 'pull_request'
+  probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,69 +17,28 @@ jobs:
           python-version: '3.11'
           cache: pip
       - run: pip install -r requirements.txt
-      - run: python -m unittest discover -s tests -v
-
-  generate-rs:
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    permissions:
-      contents: read
-    concurrency:
-      group: rs-data-writers
-      cancel-in-progress: false
-    steps:
-      - name: Checkout relative-strength
-        uses: actions/checkout@v4
-      - name: Checkout current RS baseline (read only)
-        uses: actions/checkout@v4
-        with:
-          repository: githhhh/rs-log
-          ref: main
-          path: rs-baseline
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-          cache: pip
-      - run: pip install -r requirements.txt
-      - run: python -m unittest discover -s tests -v
-      - name: Generate and validate RS
-        id: generate
-        env:
-          RS_PREVIOUS_OUTPUT: rs-baseline/output
+      - name: Compare actual raw daily session dates
         run: |
-          python relative-strength.py true
-          if test -f output/rs_meta.json; then
-            echo "publish=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      # Non-main manual runs are validation-only: no cache or data pushes.
-      - name: Checkout writable rs-log
-        if: github.ref == 'refs/heads/main' && steps.generate.outputs.publish == 'true'
-        uses: actions/checkout@v4
-        with:
-          repository: githhhh/rs-log
-          ref: main
-          token: ${{ secrets.RS_LOG_TOKEN }}
-          path: rs-log
-      - name: Commit validated CSV bundle and manifest
-        if: github.ref == 'refs/heads/main' && steps.generate.outputs.publish == 'true'
-        run: |
-          test "$(git -C rs-baseline rev-parse HEAD)" = "$(git -C rs-log rev-parse HEAD)"
-          for name in rs_stocks.csv rs_stocks_1.csv rs_stocks_2.csv rs_industries.csv RSRATING.csv rs_meta.json; do
-            cp "output/$name" "rs-log/output/$name"
-          done
-          git -C rs-log config user.email "action@github.com"
-          git -C rs-log config user.name "GitHub Action"
-          git -C rs-log add output/rs_stocks.csv output/rs_stocks_1.csv output/rs_stocks_2.csv output/rs_industries.csv output/RSRATING.csv output/rs_meta.json
-          git -C rs-log diff --staged --quiet || git -C rs-log commit -m "RS Ratings update $(python -c 'import json; print(json.load(open("output/rs_meta.json"))["market_session"])')"
-          git -C rs-log push
-      - name: Save ticker_info cache
-        if: github.ref == 'refs/heads/main' && steps.generate.outputs.publish == 'true'
-        run: |
-          git config user.email "action@github.com"
-          git config user.name "GitHub Action"
-          git add data_persist/ticker_info.json
-          git diff --staged --quiet || git commit -m "Update ticker_info cache $(date +'%Y-%m-%d')"
-          git push
+          python - <<'PY'
+          import yfinance as yf
+          from datetime import datetime, timezone, timedelta
+          from rs_publication import latest_completed_session, download_window
+          session = latest_completed_session()
+          start, end = download_window(session)
+          print("Expected:", session, "UTC:", datetime.now(timezone.utc), "end:", end, flush=True)
+          for label, call in [
+              ("SPY date-object download", lambda: yf.download("SPY", start=start, end=end, auto_adjust=True, progress=False, ignore_tz=True, threads=False)),
+              ("SPY explicit ISO dates", lambda: yf.download("SPY", start=(session-timedelta(days=8)).isoformat(), end=end.isoformat(), auto_adjust=True, progress=False, ignore_tz=True, threads=False)),
+              ("SPY period history", lambda: yf.Ticker("SPY").history(period="5d", auto_adjust=True)),
+              ("MSFT period history", lambda: yf.Ticker("MSFT").history(period="5d", auto_adjust=True)),
+              ("GSPC period history", lambda: yf.Ticker("^GSPC").history(period="5d", auto_adjust=True)),
+          ]:
+              try:
+                  df=call()
+                  print(label, "rows:",len(df), "tail raw index:", [str(i) for i in df.index[-5:]], flush=True)
+                  if len(df):
+                      i=df.index[-1]
+                      print("Raw final date:",i.date(),"UTC timestamp date:",datetime.fromtimestamp(i.timestamp(),timezone.utc).date(), flush=True)
+              except Exception as e:
+                  print(label, type(e).__name__, str(e), flush=True)
+          PY
