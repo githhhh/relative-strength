@@ -1,6 +1,8 @@
 name: Generate RS Ratings
 
 on:
+  push:
+    branches: ['verify/rs-live-preflight-20261223']
   schedule:
     - cron: '17 22 * * 1-5'  # Tue-Sat 06:17 Asia/Shanghai
   workflow_dispatch:
@@ -37,7 +39,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
-      contents: write
+      contents: read
     concurrency:
       group: rs-data-writers
       cancel-in-progress: false
