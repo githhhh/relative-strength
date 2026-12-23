@@ -159,11 +159,24 @@ class DownloadPreflightTests(unittest.TestCase):
             return real_open(filename, *args, **kwargs)
         with patch.dict(sys.modules, {"yfinance": fake_yf, "requests": fake_requests}), patch.object(builtins, "open", fixture_open), contextlib.redirect_stdout(io.StringIO()):
             spec.loader.exec_module(downloader)
+            downloader.sleep = Mock()
             with self.assertRaisesRegex(ValueError, "latest=2026-12-21, candles=252"):
                 downloader.load_prices_from_yahoo([{"ticker": "SPY"}, {"ticker": "ABC"}], market_session=SESSION)
-        fake_yf.download.assert_called_once()
-        self.assertEqual(fake_yf.download.call_args.kwargs["tickers"], ["SPY"])
-        self.assertEqual(fake_yf.download.call_args.kwargs["end"], SESSION+timedelta(days=1))
+        self.assertEqual(fake_yf.download.call_count, 3)
+        for call in fake_yf.download.call_args_list:
+            self.assertEqual(call.kwargs["tickers"], ["SPY"])
+            self.assertEqual(call.kwargs["end"], SESSION+timedelta(days=1))
+            self.assertFalse(call.kwargs["threads"])
+        # A transient stale response may recover, but only to the expected session.
+        fresh = frame.copy()
+        fresh.index = pd.bdate_range(end=SESSION, periods=252)
+        fake_yf.download.reset_mock()
+        fake_yf.download.side_effect = [frame, fresh]
+        with contextlib.redirect_stdout(io.StringIO()):
+            start, end = download_window(SESSION)
+            result = downloader.download_verified_reference("SPY", start, end, SESSION)
+        self.assertEqual(fake_yf.download.call_count, 2)
+        self.assertTrue(is_current(result["SPY"], SESSION))
 
 
 class RankingIntegrationTests(unittest.TestCase):

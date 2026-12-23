@@ -518,6 +518,29 @@ def parse_batch_download(df, batch_tickers):
 
     return result
 
+def download_yahoo_batch(batch_tickers, start_date, end_date, *, threads=True):
+    return yf.download(tickers=batch_tickers, start=start_date, end=end_date,
+                       auto_adjust=True, progress=False, threads=threads, ignore_tz=True)
+
+
+def download_verified_reference(ticker, start_date, end_date, market_session):
+    """Retry a stale/missing benchmark alone; never substitute an earlier session."""
+    symbol = escape_ticker(ticker)
+    for attempt in range(3):
+        try:
+            df = download_yahoo_batch([symbol], start_date, end_date, threads=False)
+            parsed = parse_batch_download(df, [symbol])
+            candles = parsed.get(symbol, [])
+            validate_reference(candles, market_session, ticker)
+            print(f"Reference {ticker} verified: session={candle_session(candles)}, candles={len(candles)}")
+            return parsed
+        except Exception as error:
+            if attempt == 2:
+                raise
+            print(f"Reference {ticker} attempt {attempt+1}/3 failed: {error}; retrying", flush=True)
+            sleep(5 * (attempt+1))
+
+
 def load_prices_from_yahoo(securities, info={}, market_session=None):
     """
     Main download function.
@@ -563,32 +586,16 @@ def load_prices_from_yahoo(securities, info={}, market_session=None):
 
         print(f"\n── Batch {batch_idx + 1}/{total_batches}: {len(batch)} tickers ──")
 
-        try:
-            # yfinance batch download
-            # auto_adjust=True → split/dividend adjusted prices (default since 0.2.x)
-            # group_by='ticker' → MultiIndex (Ticker, Field) — we swap it in parse_batch_download
-            df = yf.download(
-                tickers=batch_tickers,
-                start=start_date,
-                end=end_date,
-                auto_adjust=True,
-                progress=False,
-                threads=True,
-                ignore_tz=True,
-            )
-        except Exception as e:
-            if batch_idx == 0:
-                raise RuntimeError(f"Reference {ref_ticker} download failed for {market_session}") from e
-            print(f"Batch {batch_idx + 1} failed: {e}")
-            failed_tickers.extend(original_tickers)
-            continue
-
-        # Parse the downloaded DataFrame into per-ticker candle lists
-        candles_by_ticker = parse_batch_download(df, batch_tickers)
         if batch_idx == 0:
-            reference = candles_by_ticker.get(escape_ticker(ref_ticker), [])
-            validate_reference(reference, market_session, ref_ticker)
-            print(f"Reference {ref_ticker} verified: session={candle_session(reference)}, candles={len(reference)}")
+            candles_by_ticker = download_verified_reference(ref_ticker, start_date, end_date, market_session)
+        else:
+            try:
+                df = download_yahoo_batch(batch_tickers, start_date, end_date)
+            except Exception as e:
+                print(f"Batch {batch_idx + 1} failed: {e}")
+                failed_tickers.extend(original_tickers)
+                continue
+            candles_by_ticker = parse_batch_download(df, batch_tickers)
 
         # Map escaped tickers back to original, enrich with security metadata
         escaped_to_original = {escape_ticker(t): t for t in original_tickers}
