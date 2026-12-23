@@ -31,8 +31,10 @@ jobs:
           import rs_data, rs_ranking
           from rs_publication import validate_and_manifest
           session=date(2026,12,21)
+          baseline=Path("rs-baseline/output")
+          assert all((baseline / name).is_file() for name in ("rs_stocks.csv", "rs_industries.csv")), "Missing baseline CSV"
           print("Explicit historical validation only:",session,flush=True)
           rs_data.main(market_session=session)
           rs_ranking.main(True,market_session=session)
-          print("Validated historical bundle:",validate_and_manifest(Path("output"),session,Path("rs-baseline")),flush=True)
+          print("Validated historical bundle:",validate_and_manifest(Path("output"),session,Path("rs-baseline/output")),flush=True)
           PY
