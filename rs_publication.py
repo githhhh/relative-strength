@@ -29,6 +29,22 @@ def latest_completed_session(now: datetime | None = None, calendar=None) -> date
     return session.date()
 
 
+def previous_market_session(session: date, calendar=None) -> date:
+    """Previous actual XNYS trading session (not previous calendar day)."""
+    if calendar is None:
+        import exchange_calendars
+        calendar = exchange_calendars.get_calendar("XNYS")
+    return calendar.previous_session(session.isoformat()).date()
+
+
+def publication_lag(session: date, expected: date) -> int:
+    if session == expected:
+        return 0
+    if session == previous_market_session(expected):
+        return 1
+    raise ValueError(f"RS session {session} is outside the allowed window for {expected}")
+
+
 def download_window(session: date) -> tuple[date, date]:
     # yfinance end is exclusive. Keep the same 18-month history window.
     return session - timedelta(days=365 + 183), session + timedelta(days=1)
@@ -52,6 +68,18 @@ def is_current(candles: list[dict], session: date) -> bool:
         return False
 
 
+class ReferenceHistoryError(ValueError):
+    """A downloaded benchmark did not meet the requested session/coverage."""
+
+    def __init__(self, ticker: str, expected: date, actual: date | None, count: int):
+        self.actual_session = actual
+        self.candle_count = count
+        super().__init__(
+            f"Reference {ticker} lacks complete history for {expected}: "
+            f"latest={actual}, candles={count} (required >=252)"
+        )
+
+
 def validate_reference(candles: list[dict], session: date, ticker: str) -> None:
     """Fail closed with the observed reference date and coverage, not a guessed date."""
     try:
@@ -59,10 +87,7 @@ def validate_reference(candles: list[dict], session: date, ticker: str) -> None:
     except (KeyError, TypeError, ValueError, OverflowError, OSError):
         actual = None
     if actual != session or len(candles) < 252:
-        raise ValueError(
-            f"Reference {ticker} lacks complete history for {session}: "
-            f"latest={actual}, candles={len(candles)} (required >=252)"
-        )
+        raise ReferenceHistoryError(ticker, session, actual, len(candles))
 
 
 def should_generate(previous: Path | None, session: date) -> bool:
@@ -120,8 +145,12 @@ def validate_anchors(path: Path, session: date) -> None:
         raise ValueError("RSRATING.csv dates/anchors are invalid")
 
 
-def validate_and_manifest(output: Path, session: date, previous: Path | None) -> dict:
+def validate_and_manifest(output: Path, session: date, previous: Path | None, *, expected_session: date | None = None) -> dict:
     """Validate a single coherent CSV bundle before writing the publication marker."""
+    expected_session = expected_session or session
+    lag = publication_lag(session, expected_session)
+    if not should_generate(previous, session):
+        raise ValueError(f"RS session {session} is already published")
     stock_fields = ("Ticker", "Industry", *RATING_FIELDS)
     industry_fields = ("Industry", "Tickers", *RATING_FIELDS)
     stocks = index_rows(read_rows(output / "rs_stocks.csv", stock_fields), "Ticker")
@@ -155,6 +184,8 @@ def validate_and_manifest(output: Path, session: date, previous: Path | None) ->
     meta = {
         "schema_version": 1,
         "market_session": session.isoformat(),
+        "expected_market_session": expected_session.isoformat(),
+        "lag_sessions": lag,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "stock_count": len(stocks),
         "industry_count": len(industries),

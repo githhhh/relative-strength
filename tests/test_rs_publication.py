@@ -7,7 +7,7 @@ from pathlib import Path
 
 from rs_publication import (
     RATING_FIELDS, download_window, is_current, latest_completed_session,
-    should_generate, validate_and_manifest, validate_reference,
+    previous_market_session, publication_lag, should_generate, validate_and_manifest, validate_reference,
 )
 
 SESSION = date(2026, 12, 22)
@@ -22,7 +22,7 @@ def csv_write(path, fields, rows):
         writer.writerows(rows)
 
 
-def fixture(root):
+def fixture(root, session=SESSION):
     root.mkdir(exist_ok=True)
     top = [("TOP", "Software", 90, 80, 70, 60)]
     bottom = [("LOW", "Software", 20, 30, 40, 50)]
@@ -33,7 +33,7 @@ def fixture(root):
               [("Software", "TOP,LOW", 90, 80, 70, 60)])
     rows = []
     for i in range(35):
-        day = SESSION - timedelta(days=34-i)
+        day = session - timedelta(days=34-i)
         rows.append(f"{day:%Y%m%d}T,0,1000,0,{10 + i//5},0")
     (root / "RSRATING.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
 
@@ -80,6 +80,15 @@ class SessionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "latest=None, candles=0"):
             validate_reference([], SESSION, "SPY")
 
+    def test_lag_counts_trading_sessions_not_calendar_days(self):
+        monday_after_holiday = date(2026, 7, 6)
+        self.assertEqual(previous_market_session(monday_after_holiday), date(2026, 7, 2))
+        self.assertEqual(publication_lag(date(2026, 7, 2), monday_after_holiday), 1)
+        self.assertEqual(publication_lag(monday_after_holiday, monday_after_holiday), 0)
+        for invalid in (date(2026, 7, 1), date(2026, 7, 3), date(2026, 7, 7)):
+            with self.assertRaisesRegex(ValueError, "outside the allowed window"):
+                publication_lag(invalid, monday_after_holiday)
+
 
 class PublicationTests(unittest.TestCase):
     def setUp(self):
@@ -94,12 +103,30 @@ class PublicationTests(unittest.TestCase):
         self.assertTrue(should_generate(self.baseline, SESSION))
         meta = validate_and_manifest(self.output, SESSION, self.baseline)
         self.assertEqual(meta["market_session"], SESSION.isoformat())
+        self.assertEqual(meta["expected_market_session"], SESSION.isoformat())
+        self.assertEqual(meta["lag_sessions"], 0)
         self.assertEqual(meta["stock_count"], 2)
         self.assertEqual(meta["industry_count"], 1)
         self.assertFalse(should_generate(self.output, SESSION))
         self.assertTrue(should_generate(self.output, SESSION+timedelta(days=1)))
         with self.assertRaises(ValueError):
             should_generate(self.output, SESSION-timedelta(days=1))
+
+    def test_delayed_manifest_records_actual_session_and_refuses_duplicate(self):
+        prior = previous_market_session(SESSION)
+        fixture(self.output, prior)
+        meta = validate_and_manifest(self.output, prior, self.baseline, expected_session=SESSION)
+        self.assertEqual(meta["market_session"], prior.isoformat())
+        self.assertEqual(meta["expected_market_session"], SESSION.isoformat())
+        self.assertEqual(meta["lag_sessions"], 1)
+        self.assertFalse(should_generate(self.output, prior))
+        self.assertTrue(should_generate(self.output, SESSION))
+        with self.assertRaisesRegex(ValueError, "already published"):
+            validate_and_manifest(self.output, prior, self.output, expected_session=SESSION)
+        # A correct date in the CSV cannot authorize an out-of-window publication.
+        with self.assertRaisesRegex(ValueError, "outside the allowed window"):
+            validate_and_manifest(self.output, previous_market_session(prior), self.baseline,
+                                  expected_session=SESSION)
 
     def test_coverage_drop_is_not_published(self):
         csv_write(self.baseline / "rs_stocks.csv", ("Ticker",), [("A",), ("B",), ("C",)])
@@ -177,6 +204,75 @@ class DownloadPreflightTests(unittest.TestCase):
             result = downloader.download_verified_reference("SPY", start, end, SESSION)
         self.assertEqual(fake_yf.download.call_count, 2)
         self.assertTrue(is_current(result["SPY"], SESSION))
+
+        # Yahoo may include the latest date as a placeholder with no close.
+        stale_with_placeholder = frame.copy()
+        stale_with_placeholder.loc[pd.Timestamp(SESSION)] = float("nan")
+        fake_yf.download.reset_mock()
+        fake_yf.download.side_effect = [stale_with_placeholder] * 3 + [frame]
+        with contextlib.redirect_stdout(io.StringIO()):
+            selected, result = downloader.select_yahoo_reference(SESSION)
+        self.assertEqual(selected, previous_market_session(SESSION))
+        self.assertTrue(is_current(result["SPY"], selected))
+        self.assertEqual(fake_yf.download.call_count, 4)
+        self.assertEqual(fake_yf.download.call_args.kwargs["end"], selected+timedelta(days=1))
+        self.assertEqual(fake_yf.download.call_args.kwargs["start"], download_window(selected)[0])
+
+        # A valid current session is always preferred.
+        fake_yf.download.reset_mock()
+        fake_yf.download.side_effect = [fresh]
+        with contextlib.redirect_stdout(io.StringIO()):
+            selected, result = downloader.select_yahoo_reference(SESSION)
+        self.assertEqual(selected, SESSION)
+        self.assertEqual(fake_yf.download.call_count, 1)
+
+        # Older data and unknown provider failures must not silently trigger fallback.
+        older = frame.copy()
+        older.index = pd.bdate_range(end=SESSION-timedelta(days=2), periods=252)
+        for response, error_type in [(older, ValueError), (RuntimeError("network"), RuntimeError)]:
+            fake_yf.download.reset_mock()
+            fake_yf.download.side_effect = [response] * 3
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(error_type):
+                downloader.select_yahoo_reference(SESSION)
+            self.assertEqual(fake_yf.download.call_count, 3)
+
+
+class EntryPointTests(unittest.TestCase):
+    def test_already_published_delayed_session_skips_bulk_download(self):
+        import contextlib
+        import importlib.util
+        import io
+        import os
+        import sys
+        import types
+        from unittest.mock import Mock, patch
+        previous_session = previous_market_session(SESSION)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            baseline = root / "baseline"
+            fixture(baseline, previous_session)
+            validate_and_manifest(baseline, previous_session, None, expected_session=SESSION)
+            output = root / "output"
+            output.mkdir()
+            (output / "rs_meta.json").write_text("stale marker")
+            fake_data = types.ModuleType("rs_data")
+            fake_data.API_KEY = ""
+            fake_data.DATA_SOURCE = "YAHOO"
+            fake_data.select_yahoo_reference = Mock(return_value=(previous_session, {}))
+            fake_data.main = Mock()
+            fake_ranking = types.ModuleType("rs_ranking")
+            fake_ranking.main = Mock()
+            spec = importlib.util.spec_from_file_location("entry_fixture", Path(__file__).resolve().parents[1]/"relative-strength.py")
+            entry = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(entry)
+            entry.__file__ = str(root / "relative-strength.py")
+            entry.latest_completed_session = lambda: SESSION
+            with patch.dict(sys.modules, {"rs_data": fake_data, "rs_ranking": fake_ranking}), patch.dict(os.environ, {"RS_PREVIOUS_OUTPUT": str(baseline)}), patch.object(sys, "argv", ["relative-strength.py", "true"]), contextlib.redirect_stdout(io.StringIO()):
+                entry.main()
+            fake_data.select_yahoo_reference.assert_called_once_with(SESSION)
+            fake_data.main.assert_not_called()
+            fake_ranking.main.assert_not_called()
+            self.assertFalse((output / "rs_meta.json").exists())
 
 
 class RankingIntegrationTests(unittest.TestCase):

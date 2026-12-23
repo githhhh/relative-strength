@@ -15,12 +15,16 @@ TradingView indicator using this data: **https://www.tradingview.com/script/pziQ
 This fork publishes to [githhhh/rs-log](https://github.com/githhhh/rs-log) after each
 completed US market session (06:17 Asia/Shanghai, Tue–Sat). NYSE trading
 calendar controls holidays and early closes; no duplicate session is published.
+If the latest complete session's Yahoo benchmark has no valid close after retries,
+the previous trading session may be published only if its benchmark and the
+entire CSV bundle pass validation. Older data, regressions, and mixed dates are rejected.
 The weekly metadata refresh runs Sunday at 10:47 Asia/Shanghai.
 
 The workflow validates the stock/industry CSVs, the split files, seven RS anchors,
 and at least 95% of the previous stock and industry row counts before publishing
 the CSV bundle and `output/rs_meta.json` in one commit. The manifest's
-`market_session` is the actual completed trading date, not the commit date.
+`market_session` is the actual trading date of the data, not the commit date.
+`expected_market_session` and `lag_sessions` (0 or 1) explicitly record data lag.
 
 Maintainer setup: enable Actions on this fork and add the repository Actions secret
 `RS_LOG_TOKEN` with Contents read/write permission limited to `githhhh/rs-log`.

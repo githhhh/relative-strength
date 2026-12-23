@@ -17,7 +17,10 @@ import yfinance as yf
 import pandas as pd
 import dateutil.relativedelta
 import numpy as np
-from rs_publication import candle_session, download_window, latest_completed_session, validate_reference
+from rs_publication import (
+    ReferenceHistoryError, candle_session, download_window, latest_completed_session,
+    previous_market_session, validate_reference,
+)
 import re
 from io import StringIO
 from time import sleep
@@ -541,7 +544,23 @@ def download_verified_reference(ticker, start_date, end_date, market_session):
             sleep(5 * (attempt+1))
 
 
-def load_prices_from_yahoo(securities, info={}, market_session=None):
+def select_yahoo_reference(expected_session):
+    """Prefer the latest completed session. Only a verified one-session lag is allowed."""
+    start, end = download_window(expected_session)
+    try:
+        return expected_session, download_verified_reference(REFERENCE_TICKER, start, end, expected_session)
+    except ReferenceHistoryError as error:
+        prior = previous_market_session(expected_session)
+        if error.actual_session != prior or error.candle_count < 252:
+            raise
+        # Re-request the exact historical window: no mixed dates, no inferred close.
+        start, end = download_window(prior)
+        reference = download_verified_reference(REFERENCE_TICKER, start, end, prior)
+        print(f"RS data delayed: expected={expected_session}, selected={prior} (1 trading session)", flush=True)
+        return prior, reference
+
+
+def load_prices_from_yahoo(securities, info={}, market_session=None, *, verified_reference=None):
     """
     Main download function.
     Downloads in batches of BATCH_SIZE tickers for speed (target: ~25 min for 6000+ tickers).
@@ -587,7 +606,11 @@ def load_prices_from_yahoo(securities, info={}, market_session=None):
         print(f"\n── Batch {batch_idx + 1}/{total_batches}: {len(batch)} tickers ──")
 
         if batch_idx == 0:
-            candles_by_ticker = download_verified_reference(ref_ticker, start_date, end_date, market_session)
+            if verified_reference is None:
+                candles_by_ticker = download_verified_reference(ref_ticker, start_date, end_date, market_session)
+            else:
+                validate_reference(verified_reference.get(escape_ticker(ref_ticker), []), market_session, ref_ticker)
+                candles_by_ticker = verified_reference
         else:
             try:
                 df = download_yahoo_batch(batch_tickers, start_date, end_date)
@@ -714,15 +737,16 @@ def load_prices_from_tda(securities, api_key, info={}):
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 
-def save_data(source, securities, api_key, info={}, market_session=None):
+def save_data(source, securities, api_key, info={}, market_session=None, *, verified_reference=None):
     if source == "YAHOO":
-        load_prices_from_yahoo(securities, info, market_session=market_session)
+        load_prices_from_yahoo(securities, info, market_session=market_session, verified_reference=verified_reference)
     elif source == "TD_AMERITRADE":
         load_prices_from_tda(securities, api_key, info)
 
-def main(forceTDA=False, api_key=API_KEY, market_session=None):
+def main(forceTDA=False, api_key=API_KEY, market_session=None, *, verified_reference=None):
     dataSource = DATA_SOURCE if not forceTDA else "TD_AMERITRADE"
-    save_data(dataSource, SECURITIES, api_key, {"forceTDA": forceTDA}, market_session=market_session)
+    save_data(dataSource, SECURITIES, api_key, {"forceTDA": forceTDA},
+              market_session=market_session, verified_reference=verified_reference)
     write_ticker_info_file(TICKER_INFO_DICT)
 
 if __name__ == "__main__":
