@@ -15,7 +15,7 @@ from datetime import date
 from scipy.stats import linregress
 import yaml
 from rs_data import TD_API, cfg, read_json
-from rs_publication import candle_session, is_current
+from rs_publication import candle_session, is_current, validate_reference
 from functools import reduce
 import datetime
 
@@ -148,8 +148,7 @@ def rankings(market_session=None):
     stock_rs = {}
     ref = price_data[REFERENCE_TICKER]
     market_session = market_session or candle_session(ref["candles"])
-    if not is_current(ref["candles"], market_session) or len(ref["candles"]) < 252:
-        raise ValueError(f"Reference {REFERENCE_TICKER} lacks complete history for {market_session}")
+    validate_reference(ref["candles"], market_session, REFERENCE_TICKER)
 
     for ticker in price_data:
         if not cfg("SP500") and price_data[ticker].get("universe") == "S&P 500":

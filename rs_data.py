@@ -17,7 +17,7 @@ import yfinance as yf
 import pandas as pd
 import dateutil.relativedelta
 import numpy as np
-from rs_publication import download_window, latest_completed_session
+from rs_publication import candle_session, download_window, latest_completed_session, validate_reference
 import re
 from io import StringIO
 from time import sleep
@@ -538,13 +538,13 @@ def load_prices_from_yahoo(securities, info={}, market_session=None):
     ref_sec = next((s for s in securities_list if s["ticker"] == ref_ticker), None)
     non_ref = [s for s in securities_list if s["ticker"] != ref_ticker]
 
-    # All securities to process (reference first so it's always available)
-    ordered = ([ref_sec] if ref_sec else []) + non_ref
+    if ref_sec is None:
+        raise ValueError(f"Reference {ref_ticker} missing from security universe")
 
-    # Build list of (batch_of_securities) chunks
-    batches = []
+    # Validate the reference alone before downloading thousands of stocks.
+    batches = [[ref_sec]]
     batch_securities = []
-    for sec in ordered:
+    for sec in non_ref:
         batch_securities.append(sec)
         if len(batch_securities) >= BATCH_SIZE:
             batches.append(batch_securities)
@@ -577,12 +577,18 @@ def load_prices_from_yahoo(securities, info={}, market_session=None):
                 ignore_tz=True,
             )
         except Exception as e:
+            if batch_idx == 0:
+                raise RuntimeError(f"Reference {ref_ticker} download failed for {market_session}") from e
             print(f"Batch {batch_idx + 1} failed: {e}")
             failed_tickers.extend(original_tickers)
             continue
 
         # Parse the downloaded DataFrame into per-ticker candle lists
         candles_by_ticker = parse_batch_download(df, batch_tickers)
+        if batch_idx == 0:
+            reference = candles_by_ticker.get(escape_ticker(ref_ticker), [])
+            validate_reference(reference, market_session, ref_ticker)
+            print(f"Reference {ref_ticker} verified: session={candle_session(reference)}, candles={len(reference)}")
 
         # Map escaped tickers back to original, enrich with security metadata
         escaped_to_original = {escape_ticker(t): t for t in original_tickers}

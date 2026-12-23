@@ -7,7 +7,7 @@ from pathlib import Path
 
 from rs_publication import (
     RATING_FIELDS, download_window, is_current, latest_completed_session,
-    should_generate, validate_and_manifest,
+    should_generate, validate_and_manifest, validate_reference,
 )
 
 SESSION = date(2026, 12, 22)
@@ -67,6 +67,19 @@ class SessionTests(unittest.TestCase):
         self.assertFalse(is_current(candles(SESSION, float("nan")), SESSION))
         self.assertFalse(is_current([], SESSION))
 
+    def test_reference_validation_diagnoses_stale_and_short_histories(self):
+        def history(last, count):
+            return [{"datetime": datetime.combine(last-timedelta(days=count-1-i),
+                                                  datetime.min.time(), timezone.utc).timestamp(),
+                     "close": 100+i} for i in range(count)]
+        validate_reference(history(SESSION, 252), SESSION, "SPY")
+        with self.assertRaisesRegex(ValueError, "latest=2026-12-21, candles=252"):
+            validate_reference(history(SESSION-timedelta(days=1), 252), SESSION, "SPY")
+        with self.assertRaisesRegex(ValueError, "latest=2026-12-22, candles=251"):
+            validate_reference(history(SESSION, 251), SESSION, "SPY")
+        with self.assertRaisesRegex(ValueError, "latest=None, candles=0"):
+            validate_reference([], SESSION, "SPY")
+
 
 class PublicationTests(unittest.TestCase):
     def setUp(self):
@@ -116,6 +129,41 @@ class PublicationTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             validate_and_manifest(self.output, SESSION, self.baseline)
         self.assertFalse((self.output / "rs_meta.json").exists())
+
+
+class DownloadPreflightTests(unittest.TestCase):
+    def test_stale_reference_stops_before_stock_batches(self):
+        import contextlib
+        import importlib.util
+        import io
+        import sys
+        import types
+        from unittest.mock import Mock, patch
+        import pandas as pd
+
+        # Import the downloader with a stub NASDAQ response and no network I/O.
+        fake_yf = types.ModuleType("yfinance")
+        fields = ["Open", "High", "Low", "Close", "Volume"]
+        dates = pd.bdate_range(end=SESSION-timedelta(days=1), periods=252)
+        frame = pd.DataFrame(100.0, index=dates, columns=pd.MultiIndex.from_product([fields, ["SPY"]]))
+        fake_yf.download = Mock(return_value=frame)
+        fake_requests = types.ModuleType("requests")
+        fake_requests.get = Mock(return_value=Mock(text="Header\n"))
+        spec = importlib.util.spec_from_file_location("rs_data_fixture", Path(__file__).resolve().parents[1]/"rs_data.py")
+        downloader = importlib.util.module_from_spec(spec)
+        import builtins
+        real_open = builtins.open
+        def fixture_open(filename, *args, **kwargs):
+            if str(filename).endswith("data_persist/ticker_info.json"):
+                return io.StringIO("{}")
+            return real_open(filename, *args, **kwargs)
+        with patch.dict(sys.modules, {"yfinance": fake_yf, "requests": fake_requests}), patch.object(builtins, "open", fixture_open), contextlib.redirect_stdout(io.StringIO()):
+            spec.loader.exec_module(downloader)
+            with self.assertRaisesRegex(ValueError, "latest=2026-12-21, candles=252"):
+                downloader.load_prices_from_yahoo([{"ticker": "SPY"}, {"ticker": "ABC"}], market_session=SESSION)
+        fake_yf.download.assert_called_once()
+        self.assertEqual(fake_yf.download.call_args.kwargs["tickers"], ["SPY"])
+        self.assertEqual(fake_yf.download.call_args.kwargs["end"], SESSION+timedelta(days=1))
 
 
 class RankingIntegrationTests(unittest.TestCase):

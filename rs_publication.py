@@ -52,6 +52,19 @@ def is_current(candles: list[dict], session: date) -> bool:
         return False
 
 
+def validate_reference(candles: list[dict], session: date, ticker: str) -> None:
+    """Fail closed with the observed reference date and coverage, not a guessed date."""
+    try:
+        actual = candle_session(candles)
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        actual = None
+    if actual != session or len(candles) < 252:
+        raise ValueError(
+            f"Reference {ticker} lacks complete history for {session}: "
+            f"latest={actual}, candles={len(candles)} (required >=252)"
+        )
+
+
 def should_generate(previous: Path | None, session: date) -> bool:
     if previous is None:
         return True
