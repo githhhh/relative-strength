@@ -1,28 +1,13 @@
-name: Generate RS Ratings
-
+name: Read-only Yahoo close diagnosis
 on:
   push:
     branches: ['verify/rs-live-final-20261223']
-  schedule:
-    - cron: '17 22 * * 1-5'  # Tue-Sat 06:17 Asia/Shanghai
-  workflow_dispatch:
-  pull_request:
-    branches: [main]
-    paths:
-      - '*.py'
-      - 'requirements.txt'
-      - 'tests/**'
-      - '.github/workflows/output.yml'
-      - '.github/workflows/update_stocks.yml'
-
 permissions:
   contents: read
-
 jobs:
-  test:
-    if: github.event_name == 'pull_request'
+  probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,69 +17,31 @@ jobs:
           python-version: '3.11'
           cache: pip
       - run: pip install -r requirements.txt
-      - run: python -m unittest discover -s tests -v
-
-  generate-rs:
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    permissions:
-      contents: read
-    concurrency:
-      group: rs-data-writers
-      cancel-in-progress: false
-    steps:
-      - name: Checkout relative-strength
-        uses: actions/checkout@v4
-      - name: Checkout current RS baseline (read only)
-        uses: actions/checkout@v4
-        with:
-          repository: githhhh/rs-log
-          ref: 20c21eb5cf77fd152a71ed153d24e431a3cb7f95
-          path: rs-baseline
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-          cache: pip
-      - run: pip install -r requirements.txt
-      - run: python -m unittest discover -s tests -v
-      - name: Generate and validate RS
-        id: generate
-        env:
-          RS_PREVIOUS_OUTPUT: rs-baseline/output
+      - name: Compare raw and parsed valid closes
         run: |
-          python relative-strength.py true
-          if test -f output/rs_meta.json; then
-            echo "publish=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      # Non-main manual runs are validation-only: no cache or data pushes.
-      - name: Checkout writable rs-log
-        if: github.ref == 'refs/heads/main' && steps.generate.outputs.publish == 'true'
-        uses: actions/checkout@v4
-        with:
-          repository: githhhh/rs-log
-          ref: main
-          token: ${{ secrets.RS_LOG_TOKEN }}
-          path: rs-log
-      - name: Commit validated CSV bundle and manifest
-        if: github.ref == 'refs/heads/main' && steps.generate.outputs.publish == 'true'
-        run: |
-          test "$(git -C rs-baseline rev-parse HEAD)" = "$(git -C rs-log rev-parse HEAD)"
-          for name in rs_stocks.csv rs_stocks_1.csv rs_stocks_2.csv rs_industries.csv RSRATING.csv rs_meta.json; do
-            cp "output/$name" "rs-log/output/$name"
-          done
-          git -C rs-log config user.email "action@github.com"
-          git -C rs-log config user.name "GitHub Action"
-          git -C rs-log add output/rs_stocks.csv output/rs_stocks_1.csv output/rs_stocks_2.csv output/rs_industries.csv output/RSRATING.csv output/rs_meta.json
-          git -C rs-log diff --staged --quiet || git -C rs-log commit -m "RS Ratings update $(python -c 'import json; print(json.load(open("output/rs_meta.json"))["market_session"])')"
-          git -C rs-log push
-      - name: Save ticker_info cache
-        if: github.ref == 'refs/heads/main' && steps.generate.outputs.publish == 'true'
-        run: |
-          git config user.email "action@github.com"
-          git config user.name "GitHub Action"
-          git add data_persist/ticker_info.json
-          git diff --staged --quiet || git commit -m "Update ticker_info cache $(date +'%Y-%m-%d')"
-          git push
+          python - <<'PY'
+          import yfinance as yf
+          import pandas as pd
+          import rs_data
+          from datetime import datetime, timezone, timedelta
+          from rs_publication import latest_completed_session, download_window, candle_session
+          session=latest_completed_session()
+          start,end=download_window(session)
+          print("Expected:",session,"end:",end,flush=True)
+          cases=[
+              ("exact helper list", ["SPY"], lambda: rs_data.download_yahoo_batch(["SPY"],start,end,threads=False)),
+              ("direct scalar", ["SPY"], lambda: yf.download("SPY",start=start,end=end,auto_adjust=True,progress=False,ignore_tz=True,threads=False)),
+              ("direct history", ["SPY"], lambda: yf.Ticker("SPY").history(start=start,end=end,auto_adjust=True)),
+              ("multi ticker", ["SPY","AAPL","MSFT","NVDA","AMZN"],lambda:rs_data.download_yahoo_batch(["SPY","AAPL","MSFT","NVDA","AMZN"],start,end)),
+          ]
+          for label,tickers,call in cases:
+              try:
+                  df=call()
+                  close = df["Close"]
+                  print("Case:",label,"columns:",list(df.columns)[:8],"raw rows", len(df),flush=True)
+                  print("Close tail:",close.tail(3).to_string(),flush=True)
+                  parsed=rs_data.parse_batch_download(df,tickers)
+                  print("Parsed:",[(t,len(c),str(candle_session(c))) for t,c in parsed.items()],flush=True)
+              except Exception as e:
+                  print("Probe error:",label,type(e).__name__,str(e),flush=True)
+          PY
