@@ -1,47 +1,38 @@
-name: Read-only Yahoo close diagnosis
+name: Read-only historical session validation
 on:
   push:
     branches: ['verify/rs-live-final-20261223']
 permissions:
   contents: read
 jobs:
-  probe:
+  validate:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: githhhh/rs-log
+          ref: 20c21eb5cf77fd152a71ed153d24e431a3cb7f95
+          path: rs-baseline
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: pip
       - run: pip install -r requirements.txt
-      - name: Compare raw and parsed valid closes
+      - name: Validate real previous complete session only (no publication)
         run: |
           python - <<'PY'
-          import yfinance as yf
-          import pandas as pd
-          import rs_data
-          from datetime import datetime, timezone, timedelta
-          from rs_publication import latest_completed_session, download_window, candle_session
-          session=latest_completed_session()
-          start,end=download_window(session)
-          print("Expected:",session,"end:",end,flush=True)
-          cases=[
-              ("exact helper list", ["SPY"], lambda: rs_data.download_yahoo_batch(["SPY"],start,end,threads=False)),
-              ("direct scalar", ["SPY"], lambda: yf.download("SPY",start=start,end=end,auto_adjust=True,progress=False,ignore_tz=True,threads=False)),
-              ("direct history", ["SPY"], lambda: yf.Ticker("SPY").history(start=start,end=end,auto_adjust=True)),
-              ("multi ticker", ["SPY","AAPL","MSFT","NVDA","AMZN"],lambda:rs_data.download_yahoo_batch(["SPY","AAPL","MSFT","NVDA","AMZN"],start,end)),
-          ]
-          for label,tickers,call in cases:
-              try:
-                  df=call()
-                  close = df["Close"]
-                  print("Case:",label,"columns:",list(df.columns)[:8],"raw rows", len(df),flush=True)
-                  print("Close tail:",close.tail(3).to_string(),flush=True)
-                  parsed=rs_data.parse_batch_download(df,tickers)
-                  print("Parsed:",[(t,len(c),str(candle_session(c))) for t,c in parsed.items()],flush=True)
-              except Exception as e:
-                  print("Probe error:",label,type(e).__name__,str(e),flush=True)
+          from datetime import date
+          from pathlib import Path
+          import rs_data, rs_ranking
+          from rs_publication import validate_and_manifest
+          session=date(2026,12,21)
+          print("Explicit historical validation only:",session,flush=True)
+          rs_data.main(market_session=session)
+          rs_ranking.main(True,market_session=session)
+          print("Validated historical bundle:",validate_and_manifest(Path("output"),session,Path("rs-baseline")),flush=True)
           PY
