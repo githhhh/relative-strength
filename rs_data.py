@@ -17,6 +17,7 @@ import yfinance as yf
 import pandas as pd
 import dateutil.relativedelta
 import numpy as np
+from rs_publication import download_window, latest_completed_session
 import re
 from io import StringIO
 from time import sleep
@@ -517,7 +518,7 @@ def parse_batch_download(df, batch_tickers):
 
     return result
 
-def load_prices_from_yahoo(securities, info={}):
+def load_prices_from_yahoo(securities, info={}, market_session=None):
     """
     Main download function.
     Downloads in batches of BATCH_SIZE tickers for speed (target: ~25 min for 6000+ tickers).
@@ -525,9 +526,8 @@ def load_prices_from_yahoo(securities, info={}):
     Yahoo's anti-bot measures — no manual session/user-agent tricks needed.
     """
     print("*** Loading Stocks from Yahoo Finance (batch mode) ***")
-    today = date.today()
-    start_date = today - dt.timedelta(days=1 * 365 + 183)  # 18 months of data
-    end_date = today
+    market_session = market_session or latest_completed_session()
+    start_date, end_date = download_window(market_session)
 
     securities_list = list(securities)
     tickers_dict = {}
@@ -701,15 +701,15 @@ def load_prices_from_tda(securities, api_key, info={}):
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 
-def save_data(source, securities, api_key, info={}):
+def save_data(source, securities, api_key, info={}, market_session=None):
     if source == "YAHOO":
-        load_prices_from_yahoo(securities, info)
+        load_prices_from_yahoo(securities, info, market_session=market_session)
     elif source == "TD_AMERITRADE":
         load_prices_from_tda(securities, api_key, info)
 
-def main(forceTDA=False, api_key=API_KEY):
+def main(forceTDA=False, api_key=API_KEY, market_session=None):
     dataSource = DATA_SOURCE if not forceTDA else "TD_AMERITRADE"
-    save_data(dataSource, SECURITIES, api_key, {"forceTDA": forceTDA})
+    save_data(dataSource, SECURITIES, api_key, {"forceTDA": forceTDA}, market_session=market_session)
     write_ticker_info_file(TICKER_INFO_DICT)
 
 if __name__ == "__main__":

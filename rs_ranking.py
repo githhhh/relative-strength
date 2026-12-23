@@ -15,6 +15,7 @@ from datetime import date
 from scipy.stats import linregress
 import yaml
 from rs_data import TD_API, cfg, read_json
+from rs_publication import candle_session, is_current
 from functools import reduce
 import datetime
 
@@ -121,15 +122,14 @@ def pct_from_52wk_high(price, high):
 
 # ── TradingView CSV ───────────────────────────────────────────────────────────
 
-def generate_tradingview_csv(percentile_values, first_rs_values):
+def generate_tradingview_csv(percentile_values, first_rs_values, market_session):
     lines = []
     trading_days = 0
-    yesterday = datetime.date.today() - datetime.timedelta(days=1)
 
     for percentile in sorted(percentile_values):
         rs_value = first_rs_values[percentile]
         for _ in range(5):
-            trading_date = yesterday - datetime.timedelta(days=trading_days)
+            trading_date = market_session - datetime.timedelta(days=trading_days)
             date_str = trading_date.strftime("%Y%m%dT")
             lines.append(f"{date_str},0,1000,0,{rs_value},0\n")
             trading_days += 1
@@ -138,7 +138,7 @@ def generate_tradingview_csv(percentile_values, first_rs_values):
 
 # ── Rankings ──────────────────────────────────────────────────────────────────
 
-def rankings():
+def rankings(market_session=None):
     """Returns DataFrames with percentile rankings + enriched market data."""
     price_data = read_json(PRICE_DATA)
     rows = []
@@ -147,6 +147,9 @@ def rankings():
     ind_ranks = []
     stock_rs = {}
     ref = price_data[REFERENCE_TICKER]
+    market_session = market_session or candle_session(ref["candles"])
+    if not is_current(ref["candles"], market_session) or len(ref["candles"]) < 252:
+        raise ValueError(f"Reference {REFERENCE_TICKER} lacks complete history for {market_session}")
 
     for ticker in price_data:
         if not cfg("SP500") and price_data[ticker].get("universe") == "S&P 500":
@@ -159,6 +162,8 @@ def rankings():
             continue
         try:
             candles    = price_data[ticker]["candles"]
+            if not is_current(candles, market_session):
+                continue
             closes     = [c["close"] for c in candles]
             closes_ref = [c["close"] for c in ref["candles"]]
 
@@ -274,7 +279,7 @@ def rankings():
             first_rs_values[percentile] = matching.iloc[0][TITLE_RS]
 
     if len(first_rs_values) == len(percentile_values):
-        tv_csv = generate_tradingview_csv(percentile_values, first_rs_values)
+        tv_csv = generate_tradingview_csv(percentile_values, first_rs_values, market_session)
         with open(os.path.join(DIR, "output", "RSRATING.csv"), "w") as f:
             f.write(tv_csv)
         print("✓ RSRATING.csv generated for TradingView.")
@@ -341,8 +346,8 @@ def rankings():
     return dfs
 
 
-def main(skipEnter=False):
-    ranks = rankings()
+def main(skipEnter=False, market_session=None):
+    ranks = rankings(market_session)
     print(ranks[0])
     print("***\nYour 'rs_stocks.csv' is in the output folder.\n***")
     if not skipEnter and cfg("EXIT_WAIT_FOR_ENTER"):

@@ -1,0 +1,173 @@
+import csv
+import json
+import tempfile
+import unittest
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+from rs_publication import (
+    RATING_FIELDS, download_window, is_current, latest_completed_session,
+    should_generate, validate_and_manifest,
+)
+
+SESSION = date(2026, 12, 22)
+STOCK_FIELDS = ("Ticker", "Industry", *RATING_FIELDS)
+INDUSTRY_FIELDS = ("Industry", "Tickers", *RATING_FIELDS)
+
+
+def csv_write(path, fields, rows):
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(fields)
+        writer.writerows(rows)
+
+
+def fixture(root):
+    root.mkdir(exist_ok=True)
+    top = [("TOP", "Software", 90, 80, 70, 60)]
+    bottom = [("LOW", "Software", 20, 30, 40, 50)]
+    csv_write(root / "rs_stocks.csv", STOCK_FIELDS, top + bottom)
+    csv_write(root / "rs_stocks_1.csv", STOCK_FIELDS, top)
+    csv_write(root / "rs_stocks_2.csv", STOCK_FIELDS, bottom)
+    csv_write(root / "rs_industries.csv", INDUSTRY_FIELDS,
+              [("Software", "TOP,LOW", 90, 80, 70, 60)])
+    rows = []
+    for i in range(35):
+        day = SESSION - timedelta(days=34-i)
+        rows.append(f"{day:%Y%m%d}T,0,1000,0,{10 + i//5},0")
+    (root / "RSRATING.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+
+class SessionTests(unittest.TestCase):
+    def test_winter_summer_schedule(self):
+        for timestamp, expected in [
+            ("2026-12-22T22:17:00+00:00", date(2026,12,22)),
+            ("2026-07-07T22:17:00+00:00", date(2026,7,7)),
+        ]:
+            self.assertEqual(latest_completed_session(datetime.fromisoformat(timestamp)), expected)
+
+    def test_holiday_weekend_and_early_close(self):
+        for timestamp, expected in [
+            ("2026-07-03T22:17:00+00:00", date(2026,7,2)),
+            ("2026-12-26T22:17:00+00:00", date(2026,12,24)),
+            ("2026-11-27T17:59:00+00:00", date(2026,11,25)),
+            ("2026-11-27T18:01:00+00:00", date(2026,11,27)),
+            ("2026-12-21T20:59:00+00:00", date(2026,12,18)),
+        ]:
+            with self.subTest(timestamp=timestamp):
+                self.assertEqual(latest_completed_session(datetime.fromisoformat(timestamp)), expected)
+
+    def test_exclusive_end_and_current_candle(self):
+        self.assertEqual(download_window(SESSION)[1], date(2026,12,23))
+        def candles(day, close=100):
+            return [{"datetime": datetime.combine(day, datetime.min.time(), timezone.utc).timestamp(), "close": close}]
+        self.assertTrue(is_current(candles(SESSION), SESSION))
+        self.assertFalse(is_current(candles(SESSION-timedelta(days=1)), SESSION))
+        self.assertFalse(is_current(candles(SESSION+timedelta(days=1)), SESSION))
+        self.assertFalse(is_current(candles(SESSION, float("nan")), SESSION))
+        self.assertFalse(is_current([], SESSION))
+
+
+class PublicationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.output = Path(self.tmp.name) / "output"
+        self.baseline = Path(self.tmp.name) / "baseline"
+        fixture(self.output)
+        fixture(self.baseline)
+
+    def test_valid_bundle_and_idempotence(self):
+        self.assertTrue(should_generate(self.baseline, SESSION))
+        meta = validate_and_manifest(self.output, SESSION, self.baseline)
+        self.assertEqual(meta["market_session"], SESSION.isoformat())
+        self.assertEqual(meta["stock_count"], 2)
+        self.assertEqual(meta["industry_count"], 1)
+        self.assertFalse(should_generate(self.output, SESSION))
+        self.assertTrue(should_generate(self.output, SESSION+timedelta(days=1)))
+        with self.assertRaises(ValueError):
+            should_generate(self.output, SESSION-timedelta(days=1))
+
+    def test_coverage_drop_is_not_published(self):
+        csv_write(self.baseline / "rs_stocks.csv", ("Ticker",), [("A",), ("B",), ("C",)])
+        with self.assertRaisesRegex(ValueError, "coverage"):
+            validate_and_manifest(self.output, SESSION, self.baseline)
+        self.assertFalse((self.output / "rs_meta.json").exists())
+
+    def test_mixed_split_rejected(self):
+        csv_write(self.output / "rs_stocks_2.csv", STOCK_FIELDS,
+                  [("OTHER", "Software", 20, 30, 40, 50)])
+        with self.assertRaisesRegex(ValueError, "split"):
+            validate_and_manifest(self.output, SESSION, self.baseline)
+        self.assertFalse((self.output / "rs_meta.json").exists())
+
+    def test_wrong_industry_membership_rejected(self):
+        csv_write(self.output / "rs_industries.csv", INDUSTRY_FIELDS,
+                  [("Software", "TOP,MISSING", 90, 80, 70, 60)])
+        with self.assertRaisesRegex(ValueError, "membership"):
+            validate_and_manifest(self.output, SESSION, self.baseline)
+
+    def test_stale_anchor_rejected(self):
+        with self.assertRaisesRegex(ValueError, "dates/anchors"):
+            validate_and_manifest(self.output, SESSION+timedelta(days=1), self.baseline)
+
+    def test_missing_anchor_rejected(self):
+        (self.output / "RSRATING.csv").unlink()
+        with self.assertRaises(FileNotFoundError):
+            validate_and_manifest(self.output, SESSION, self.baseline)
+        self.assertFalse((self.output / "rs_meta.json").exists())
+
+
+class RankingIntegrationTests(unittest.TestCase):
+    def test_ranking_bundle_uses_reference_session_and_excludes_stale_stock(self):
+        import contextlib
+        import importlib.util
+        import io
+        import math
+        import sys
+        import types
+        from unittest.mock import patch
+        # Import these before temporarily replacing the network-dependent rs_data module.
+        import numpy
+        import pandas
+        import scipy.stats
+        import yaml
+
+        def candles(growth, end=SESSION):
+            return [
+                {"close": 100 * math.exp(growth * i / 300), "volume": 1000,
+                 "datetime": datetime.combine(end-timedelta(days=299-i),
+                                               datetime.min.time(), timezone.utc).timestamp()}
+                for i in range(300)
+            ]
+        data = {"SPY":{"candles": candles(0.1), "industry":"Reference", "sector":"Reference"}}
+        for i in range(220):
+            data[f"S{i:03}"] = {"candles": candles(0.002*i),
+                               "industry": f"Industry{i%10}", "sector":"Sector"}
+        data["STALE"] = {"candles":candles(0.3, SESSION-timedelta(days=1)),
+                         "industry":"Industry0", "sector":"Sector"}
+        configs = {"REFERENCE_TICKER":"SPY", "MIN_PERCENTILE":0, "USE_ALL_LISTED_STOCKS":True,
+                   "SP500":True,"SP400":True,"SP600":True,"NQ100":True}
+        fake_data = types.ModuleType("rs_data")
+        fake_data.TD_API = ""
+        fake_data.cfg = configs.get
+        fake_data.read_json = lambda name: data if "price_history" in str(name) else {}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {"rs_data":fake_data}):
+            root = Path(tmp)
+            (root/"output").mkdir()
+            spec = importlib.util.spec_from_file_location("ranking_fixture", Path(__file__).resolve().parents[1]/"rs_ranking.py")
+            ranking = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(ranking)
+            ranking.DIR = str(root)
+            with contextlib.redirect_stdout(io.StringIO()):
+                ranking.rankings(SESSION)
+            meta = validate_and_manifest(root/"output", SESSION, None)
+            self.assertEqual(meta["stock_count"],221)
+            self.assertEqual(meta["industry_count"],10)
+            self.assertNotIn("STALE", (root/"output"/"rs_stocks.csv").read_text())
+            with self.assertRaisesRegex(ValueError,"Reference"):
+                ranking.rankings(SESSION+timedelta(days=1))
+
+
+if __name__ == "__main__":
+    unittest.main()
