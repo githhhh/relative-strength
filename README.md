@@ -12,21 +12,38 @@ TradingView indicator using this data: **https://www.tradingview.com/script/pziQ
 
 ## Daily Generated Outputs
 
-Updated every weekday automatically via GitHub Actions (~16 min run, ~6100 tickers).
+This fork publishes to [githhhh/rs-log](https://github.com/githhhh/rs-log) after each
+completed US market session (06:17 Asia/Shanghai, Tue–Sat). NYSE trading
+calendar controls holidays and early closes; no duplicate session is published.
+If the latest complete session's Yahoo benchmark has no valid close after retries,
+the previous trading session may be published only if its benchmark and the
+entire CSV bundle pass validation. Older data, regressions, and mixed dates are rejected.
+The weekly metadata refresh runs Sunday at 10:47 Asia/Shanghai.
+
+The workflow validates the stock/industry CSVs, the split files, seven RS anchors,
+and at least 95% of the previous stock and industry row counts before publishing
+the CSV bundle and `output/rs_meta.json` in one commit. The manifest's
+`market_session` is the actual trading date of the data, not the commit date.
+`expected_market_session` and `lag_sessions` (0 or 1) explicitly record data lag.
+
+Maintainer setup: enable Actions on this fork and add the repository Actions secret
+`RS_LOG_TOKEN` with Contents read/write permission limited to `githhhh/rs-log`.
+Manual runs on a non-main branch validate without pushing to either repository.
+This fork does not publish to Fred6725's TradingView Pine Seeds repository.
 
 ### Browsable on GitHub (rendered as table)
 
 | File | Content |
 |------|---------|
-| [rs_stocks_1.csv](https://github.com/Fred6725/rs-log/blob/main/output/rs_stocks_1.csv) | Stocks — Percentile 50 to 99 (strongest) |
-| [rs_stocks_2.csv](https://github.com/Fred6725/rs-log/blob/main/output/rs_stocks_2.csv) | Stocks — Percentile 0 to 49 |
-| [rs_industries.csv](https://github.com/Fred6725/rs-log/blob/main/output/rs_industries.csv) | Industry rankings |
+| [rs_stocks_1.csv](https://github.com/githhhh/rs-log/blob/main/output/rs_stocks_1.csv) | Stocks — Percentile 50 to 99 (strongest) |
+| [rs_stocks_2.csv](https://github.com/githhhh/rs-log/blob/main/output/rs_stocks_2.csv) | Stocks — Percentile 0 to 49 |
+| [rs_industries.csv](https://github.com/githhhh/rs-log/blob/main/output/rs_industries.csv) | Industry rankings |
 
 ### Full dataset (download / Google Sheets)
 
 | File | Content |
 |------|---------|
-| [rs_stocks.csv](https://github.com/Fred6725/rs-log/blob/main/output/rs_stocks.csv) | All ~6100 stocks in one file |
+| [rs_stocks.csv](https://github.com/githhhh/rs-log/blob/main/output/rs_stocks.csv) | All ~6100 stocks in one file |
 
 ---
 
@@ -39,7 +56,7 @@ Use the **raw** GitHub URLs with `IMPORTDATA()` — no login required, auto-refr
 
 Paste this in cell `A1`:
 ```
-=IMPORTDATA("https://raw.githubusercontent.com/Fred6725/rs-log/main/output/rs_stocks.csv",",",0)
+=IMPORTDATA("https://raw.githubusercontent.com/githhhh/rs-log/main/output/rs_stocks.csv",",",0)
 ```
 
 ### What you can filter on
@@ -111,7 +128,7 @@ All tickers from [nasdaqtrader.com](https://www.nasdaqtrader.com/dynamic/symdir/
 - Python 3.10 or higher (3.11 recommended)
 
 ```bash
-git clone https://github.com/Fred6725/relative-strength.git
+git clone https://github.com/githhhh/relative-strength.git
 cd relative-strength
 pip install -r requirements.txt
 python relative-strength.py true

@@ -8,3 +8,4 @@ curl_cffi>=0.6.0
 lxml>=4.9.0
 python-dateutil>=2.8.0
 html5lib>=1.1
+exchange-calendars==4.13.4

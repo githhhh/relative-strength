@@ -2,12 +2,17 @@ name: Update Stocks Data Weekly
 
 on:
   schedule:
-    - cron: '0 0 * * 0'  # Every Sunday at midnight UTC
+    - cron: '47 2 * * 0'  # Sunday 10:47 Asia/Shanghai
   workflow_dispatch:
 
 jobs:
   update-stocks:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: rs-data-writers
+      cancel-in-progress: false
     timeout-minutes: 360   # 6h max — 6800 tickers × ~1.5s = ~3h expected
 
     steps:
@@ -29,6 +34,7 @@ jobs:
         run: python data_persist/update_stocks.py
 
       - name: Commit and push updated ticker_info.json
+        if: github.ref == 'refs/heads/main'
         run: |
           git config user.email "action@github.com"
           git config user.name "GitHub Action"
